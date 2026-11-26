@@ -7,12 +7,19 @@ import sqlite3
 from contextlib import asynccontextmanager
 from typing import Annotated
 
-from fastapi import Depends, FastAPI, Path, Query
+from fastapi import Body, Depends, FastAPI, Path, Query, Request
 from fastapi.responses import JSONResponse, RedirectResponse
 
 from .db import init_db
+from .demo_seed import seed_demo_data
 from .ownership import OwnershipConflictError
 from .schemas import ClaimRequest, ClaimResponse, ConflictResponse, StateResponse
+from .slot_schemas import (
+    SLOT_TRIAL_EXAMPLES,
+    SlotTrialRequest,
+    SlotTrialResponse,
+)
+from .slot_trial import SnapshotTargetsError, run_trial
 from .service import (
     conflict_payload,
     get_state,
@@ -26,6 +33,14 @@ DB_PATH = os.getenv("DB_PATH", "rehearsal.db")
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     init_db(DB_PATH)
+    # Best-effort, idempotent demo targets for /docs examples. A read-only
+    # trial never depends on seeding for caller-supplied committed data.
+    try:
+        seeded = seed_demo_data(DB_PATH)
+        if seeded:
+            print(f"[startup] seeded slot-trial demo targets: {', '.join(seeded)}")
+    except Exception as exc:  # pragma: no cover - seeding must not block startup
+        print(f"[startup] slot-trial demo seed skipped: {exc!r}")
     yield
 
 
@@ -195,3 +210,52 @@ def delete_state(conn: Database, deployment: DeploymentQuery = "default"):
 )
 def delete_deployment_state(deployment: DeploymentPath, conn: Database):
     return reset_state(conn, deployment)
+
+
+# ---------------------------------------------------------------------------
+# Read-only reserved-slot trial
+# ---------------------------------------------------------------------------
+
+
+@app.exception_handler(SnapshotTargetsError)
+async def snapshot_targets_error_handler(
+    _request: Request,
+    exc: SnapshotTargetsError,
+) -> JSONResponse:
+    return JSONResponse(status_code=422, content=exc.payload)
+
+
+def _run_slot_trial(payload: SlotTrialRequest, conn: Database) -> dict:
+    # Only reads happen inside run_trial (one consistent SQLite snapshot).
+    return run_trial(conn, payload)
+
+
+@app.post(
+    "/api/v1/reservation-trials",
+    response_model=SlotTrialResponse,
+    tags=["slot-trial"],
+    summary="只读试算：任一节点故障后补齐副本的最少共用预留空槽方案",
+)
+@app.post("/slot-trial", response_model=SlotTrialResponse, include_in_schema=False)
+@app.post(
+    "/reservation-trials",
+    response_model=SlotTrialResponse,
+    include_in_schema=False,
+)
+@app.post(
+    "/api/reservation-trials",
+    response_model=SlotTrialResponse,
+    include_in_schema=False,
+)
+@app.post(
+    "/trials/slot-reservation",
+    response_model=SlotTrialResponse,
+    include_in_schema=False,
+)
+def submit_reservation_trial(
+    conn: Database,
+    payload: SlotTrialRequest = Body(..., openapi_examples=SLOT_TRIAL_EXAMPLES),
+):
+    """只读试算接口：不写入或修改任何演练状态。"""
+
+    return _run_slot_trial(payload, conn)
